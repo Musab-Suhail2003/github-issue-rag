@@ -156,7 +156,7 @@ with st.sidebar:
         "pairs with MultipleNegativesRankingLoss."
     )
     st.caption(
-        "**Why 0.32 and not 0.9** · ground truth is maintainer-marked, so real "
+        f"**Why {manifest['recall_at_10']:.2f} and not 0.9** · ground truth is maintainer-marked, so real "
         "duplicates nobody linked count as misses. The number is a floor."
     )
     k = st.slider("Results", 5, 25, 10)
