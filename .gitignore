@@ -29,3 +29,6 @@ space/
 
 # generated: contains INTERVIEW.md, must not reach the public repo
 issue-rag-notes.pdf
+
+# database dump moved by scripts/snapshot.py
+db.sql.gz

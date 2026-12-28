@@ -17,7 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src import db  # noqa: E402
+from src import db, repos  # noqa: E402
 from src.embed import MAX_CHARS  # noqa: E402
 
 MODEL_KEY = "bge-small-ft-hardneg"   # stage 5c, the best retriever
@@ -26,6 +26,10 @@ OUT = Path(__file__).resolve().parent.parent / "artifacts"
 
 
 def main() -> None:
+    # The manifest below hardcodes vscode's model and scores, so exporting another
+    # repo would overwrite the live artifacts with wrong numbers.
+    if repos.current().slug != repos.DEFAULT:
+        sys.exit("export.py only supports microsoft/vscode so far")
     OUT.mkdir(exist_ok=True)
     conn = db.connect()
 

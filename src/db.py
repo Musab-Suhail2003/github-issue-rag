@@ -17,12 +17,14 @@ import pymysql
 import pymysql.cursors
 from dotenv import load_dotenv
 
+from src import repos
+
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schema.sql"
 
 
 def connect(autocommit: bool = False):
-    """Open a connection using credentials from .env."""
+    """Open the current repo's database (see repos.py) with .env credentials."""
     load_dotenv(ROOT / ".env")
     missing = [k for k in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD")
                if not os.getenv(k)]
@@ -31,7 +33,7 @@ def connect(autocommit: bool = False):
     return pymysql.connect(
         host=os.getenv("DB_HOST", "127.0.0.1"),
         port=int(os.getenv("DB_PORT", "3306")),
-        database=os.getenv("DB_NAME"),
+        database=repos.current().db_name or os.getenv("DB_NAME"),
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
         charset="utf8mb4",

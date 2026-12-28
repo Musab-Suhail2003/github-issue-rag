@@ -1,0 +1,113 @@
+# Fetch a repo's issues without a permanent database: restore the last snapshot
+# into a temporary MariaDB, crawl, then save it back to Hugging Face.
+name: Fetch issues
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository (must be in src/repos.py)
+        type: choice
+        options: [flutter/flutter]
+      limit:
+        description: Stop after about N issues (blank = everything)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Two runs on one repo would overwrite each other's snapshot.
+concurrency:
+  group: fetch-${{ inputs.repo }}
+
+env:
+  ISSUE_REPO: ${{ inputs.repo }}
+  LIMIT: ${{ inputs.limit }}
+  # Throwaway database inside the job, so this password protects nothing.
+  DB_HOST: 127.0.0.1
+  DB_PORT: "3306"
+  DB_NAME: issue_rag
+  DB_USER: root
+  DB_PASSWORD: ci
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      mariadb:
+        image: mariadb:12.3
+        env:
+          MARIADB_ROOT_PASSWORD: ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          grep -E '^(requests|python-dotenv|PyMySQL|huggingface-hub)==' requirements.txt > ci.txt
+          pip install -q -r ci.txt
+
+      - name: Restore snapshot
+        id: restore
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          DB=$(python -c "from src import repos; print(repos.current().db_name or 'issue_rag')")
+          echo "DB=$DB" >> "$GITHUB_ENV"
+          docker exec "$DB_CONTAINER" mariadb -uroot -pci -e \
+            "CREATE DATABASE IF NOT EXISTS $DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+          python scripts/snapshot.py load
+          if [ -f db.sql.gz ]; then
+            gunzip -c db.sql.gz | docker exec -i "$DB_CONTAINER" \
+              mariadb -uroot -pci --default-character-set=utf8mb4 --max-allowed-packet=64M "$DB"
+          fi
+          python -m src.db --init
+
+      - name: Fetch
+        id: fetch
+        timeout-minutes: 310   # leaves time to save progress before the job limit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          DONE=$(python -c "from src import db; print(db.get_state(db.connect(), 'backfill_complete') or '')")
+          ARGS=()
+          if [ -n "$DONE" ]; then ARGS+=(--since auto); fi
+          if [ -n "$LIMIT" ]; then ARGS+=(--limit "$LIMIT"); fi
+          python -m src.fetch "${ARGS[@]}"
+
+      # Built once, then frozen: a test set that moved with every refresh would
+      # make recall numbers from different dates incomparable.
+      - name: Count duplicate pairs
+        run: |
+          set -euo pipefail
+          DONE=$(python -c "from src import db; print(db.get_state(db.connect(), 'backfill_complete') or '')")
+          if [ -z "$DONE" ]; then echo "backfill not finished, skipping"; exit 0; fi
+          SET=$(python -c "from src import repos; print(repos.current().testset_path)")
+          ARGS=(); if [ -f "$SET" ]; then ARGS+=(--stats); fi
+          python -m src.testset "${ARGS[@]}" | tee pairs.txt
+          { echo "## $ISSUE_REPO"; echo '```'; cat pairs.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Runs after a failed or cancelled fetch too, so the next run resumes. Not
+      # after a failed restore, which would replace good data with an empty dump.
+      - name: Save snapshot
+        if: always() && steps.restore.outcome == 'success'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$DB_CONTAINER" mariadb-dump -uroot -pci --single-transaction \
+            --default-character-set=utf8mb4 --max-allowed-packet=64M \
+            "$DB" issues comments issue_labels fetch_state | gzip > db.sql.gz
+          python scripts/snapshot.py save

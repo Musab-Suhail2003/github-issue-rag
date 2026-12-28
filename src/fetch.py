@@ -4,6 +4,8 @@
     python -m src.fetch --since auto     # incremental refresh
     python -m src.fetch --numbers 1,2,3  # top up specific issues
 
+The repository comes from ISSUE_REPO (see repos.py), default microsoft/vscode.
+
 Uses the `issues` connection, not `search`: search caps at 1,000 results, and
 `issues` excludes pull requests by construction.
 """
@@ -20,12 +22,9 @@ from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
 
-from src import db
+from src import db, repos
 
-REPO_OWNER, REPO_NAME = "microsoft", "vscode"
-CORPUS_START = datetime(2024, 1, 1)
 API = "https://api.github.com/graphql"
-CORPUS_EST = 84_877  # measured in stage 0, used only for progress ETA
 
 ISSUE_FIELDS = """
 fragment IssueFields on Issue {
@@ -43,8 +42,8 @@ fragment IssueFields on Issue {
 # comment. comment_count vs comments_fetched records where this truncates.
 
 Q_BACKFILL = ISSUE_FIELDS + """
-query Backfill($cursor: String, $pageSize: Int!) {
-  repository(owner: "%s", name: "%s") {
+query Backfill($owner: String!, $name: String!, $cursor: String, $pageSize: Int!) {
+  repository(owner: $owner, name: $name) {
     issues(first: $pageSize, orderBy: {field: CREATED_AT, direction: DESC}, after: $cursor) {
       pageInfo { hasNextPage endCursor }
       nodes { ...IssueFields }
@@ -52,11 +51,11 @@ query Backfill($cursor: String, $pageSize: Int!) {
   }
   rateLimit { cost remaining resetAt }
 }
-""" % (REPO_OWNER, REPO_NAME)
+"""
 
 Q_SINCE = ISSUE_FIELDS + """
-query Since($cursor: String, $pageSize: Int!, $since: DateTime!) {
-  repository(owner: "%s", name: "%s") {
+query Since($owner: String!, $name: String!, $cursor: String, $pageSize: Int!, $since: DateTime!) {
+  repository(owner: $owner, name: $name) {
     issues(first: $pageSize, orderBy: {field: UPDATED_AT, direction: DESC},
            filterBy: {since: $since}, after: $cursor) {
       pageInfo { hasNextPage endCursor }
@@ -65,7 +64,7 @@ query Since($cursor: String, $pageSize: Int!, $since: DateTime!) {
   }
   rateLimit { cost remaining resetAt }
 }
-""" % (REPO_OWNER, REPO_NAME)
+"""
 
 
 def gql(session: requests.Session, query: str, variables: dict, tries: int = 5) -> dict:
@@ -106,7 +105,7 @@ def ts(value: str | None) -> datetime | None:
     if not value:
         return None
     # Naive UTC: MariaDB DATETIME has no timezone and the API is all UTC.
-    # Keeping tzinfo would break comparisons against CORPUS_START.
+    # Keeping tzinfo would break comparisons against corpus_start.
     return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
 
 
@@ -147,6 +146,7 @@ def write_batch(conn, nodes: list[dict]) -> None:
 
 def crawl(conn, session, mode: str, since: datetime | None,
           page_size: int, limit: int | None) -> int:
+    repo = repos.current()
     query = Q_BACKFILL if mode == "backfill" else Q_SINCE
     cursor_key = f"{mode}_cursor"
     cursor = db.get_state(conn, cursor_key)
@@ -154,14 +154,20 @@ def crawl(conn, session, mode: str, since: datetime | None,
         print(f"resuming {mode} from saved cursor")
 
     # Watermark taken BEFORE the crawl. If set at the end, an issue updated
-    # mid-crawl would fall in the gap and never be seen again.
-    started = datetime.now(timezone.utc)
+    # mid-crawl would fall in the gap and never be seen again. Saved, so a resumed
+    # crawl keeps its original start time.
+    started_key = f"{mode}_started_at"
+    started = db.get_state(conn, started_key) if cursor else None
+    if not started:
+        started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.set_state(conn, started_key, started)
 
     total = skipped = page = 0
     t0 = time.time()
     try:
         while True:
-            variables = {"cursor": cursor, "pageSize": page_size}
+            variables = {"owner": repo.owner, "name": repo.name,
+                         "cursor": cursor, "pageSize": page_size}
             if mode == "since":
                 variables["since"] = since.strftime("%Y-%m-%dT%H:%M:%SZ")
             data = gql(session, query, variables)
@@ -171,13 +177,13 @@ def crawl(conn, session, mode: str, since: datetime | None,
             keep, stop = [], False
             for node in nodes:
                 created, updated = ts(node["createdAt"]), ts(node["updatedAt"])
-                if mode == "backfill" and created < CORPUS_START:
+                if mode == "backfill" and created < repo.corpus_start:
                     stop = True  # sorted newest-first, so the rest is older too
                     break
                 if mode == "since" and updated < since:
                     stop = True  # ordered UPDATED_AT DESC
                     break
-                if created < CORPUS_START:
+                if created < repo.corpus_start:
                     skipped += 1  # updated recently but filed before the bound
                     continue
                 keep.append(node)
@@ -194,7 +200,7 @@ def crawl(conn, session, mode: str, since: datetime | None,
             rl = data.get("rateLimit") or {}
             rate = total / max(1e-6, time.time() - t0)
             oldest = ts(keep[-1]["createdAt"]) if keep else None
-            eta = (CORPUS_EST - total) / rate / 60 if mode == "backfill" and rate else 0
+            eta = (repo.corpus_est - total) / rate / 60 if mode == "backfill" and rate else 0
             print(f"  page {page:>4}  +{len(keep):>3}  total {total:>6,}  "
                   f"{rate:>5.1f}/s  oldest {str(oldest)[:10]}  "
                   f"rl {rl.get('remaining', '?')}"
@@ -215,7 +221,7 @@ def crawl(conn, session, mode: str, since: datetime | None,
     db.set_state(conn, cursor_key, None)
     if mode == "backfill":
         db.set_state(conn, "backfill_complete", "1")
-    db.set_state(conn, "last_fetch_completed_at", started.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    db.set_state(conn, "last_fetch_completed_at", started)
     conn.commit()
     if skipped:
         print(f"  ({skipped:,} touched but outside the corpus window)")
@@ -228,12 +234,13 @@ def fetch_numbers(conn, session, numbers: list[int], chunk: int = 40) -> int:
     Escape hatch for admitting pre-2024 canonical targets later without
     refetching everything.
     """
+    target = repos.current()
     written = 0
     for i in range(0, len(numbers), chunk):
         batch = numbers[i:i + chunk]
         aliases = "\n".join(f"n{n}: issue(number: {n}) {{ ...IssueFields }}" for n in batch)
         query = ISSUE_FIELDS + (
-            f'query {{ repository(owner: "{REPO_OWNER}", name: "{REPO_NAME}") '
+            f'query {{ repository(owner: "{target.owner}", name: "{target.name}") '
             f"{{\n{aliases}\n}} rateLimit {{ remaining resetAt }} }}"
         )
         data = gql(session, query, {})
@@ -250,7 +257,7 @@ def fetch_numbers(conn, session, numbers: list[int], chunk: int = 40) -> int:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Ingest microsoft/vscode issues into MariaDB")
+    ap = argparse.ArgumentParser(description="Ingest a repo's issues into MariaDB")
     ap.add_argument("--since", help="ISO date, or 'auto' to read fetch_state")
     ap.add_argument("--numbers", help="comma-separated issue numbers to top up")
     ap.add_argument("--page-size", type=int, default=50)
@@ -281,7 +288,8 @@ def main() -> None:
             print(f"== incremental refresh, updated since {since} ==")
             crawl(conn, session, "since", since, args.page_size, args.limit)
         else:
-            print(f"== backfill, issues created >= {CORPUS_START.date()} ==")
+            repo = repos.current()
+            print(f"== backfill {repo.slug}, issues created >= {repo.corpus_start.date()} ==")
             crawl(conn, session, "backfill", None, args.page_size, args.limit)
 
     print("\n" + json.dumps(db.counts(conn), indent=1, default=str))
