@@ -42,8 +42,10 @@ def main() -> None:
             # An auth or network error raises here, so it cannot be mistaken for
             # "no snapshot yet" and later overwrite a good one.
             if api.file_exists(SNAPSHOT_REPO, remote, repo_type="dataset"):
-                shutil.copy(hf_hub_download(SNAPSHOT_REPO, remote, repo_type="dataset",
-                                            token=api.token), local)
+                # copyfile, not copy: cached files are read-only, and copying that
+                # mode would stop the later dump from overwriting this one.
+                shutil.copyfile(hf_hub_download(SNAPSHOT_REPO, remote, repo_type="dataset",
+                                                token=api.token), local)
                 print(f"loaded {remote}")
             else:
                 print(f"no {remote} yet")
