@@ -1,0 +1,45 @@
+# Can GitHub Actions start a Colab GPU with nobody signed in? Everything that
+# trains or encodes on Colab depends on this. Needs the COLAB_TOKEN secret, made
+# by scripts/colab_login.py.
+name: Colab check
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: colab
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # Pinned: 1.0 changes the sign-in and will need a Google Cloud project.
+      - run: pip install -q google-colab-cli==0.8.1
+
+      - name: Sign in
+        env:
+          COLAB_TOKEN: ${{ secrets.COLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$COLAB_TOKEN" ]; then echo "::error::COLAB_TOKEN is not set"; exit 1; fi
+          mkdir -p ~/.config/colab-cli
+          (umask 077; printf '%s' "$COLAB_TOKEN" > ~/.config/colab-cli/token.json)
+
+      # </dev/null: a rejected sign-in must fail, not wait for someone to type a code.
+      - name: Run on a T4
+        run: |
+          set -euo pipefail
+          colab run -s gha-check --gpu T4 --timeout 300 scripts/colab_check.py </dev/null | tee out.txt
+          grep -q '^COLAB_CHECK_OK' out.txt
+
+      # Only this session: --all would also close notebooks opened in a browser.
+      - name: Release the GPU
+        if: always()
+        run: colab stop -s gha-check </dev/null || true
