@@ -14,7 +14,7 @@ import sys
 from importlib import resources
 
 from colab_cli import auth
-from colab_cli.client import Client, Prod
+from colab_cli.client import Client, ColabRequestError, Prod
 from google.auth.transport.requests import AuthorizedSession
 
 SECRET = "COLAB_TOKEN"
@@ -35,8 +35,19 @@ def main() -> None:
     if not creds.refresh_token:
         sys.exit("Google returned no refresh token, so nothing was saved. Try again.")
 
+    # Google shows each permission as its own checkbox, so one can be left off.
+    granted = creds.scopes or []
+    granted = granted.split() if isinstance(granted, str) else list(granted)
+    missing = [x for x in SCOPES if x not in granted]
+    if missing:
+        sys.exit("Nothing was saved: these permissions were not ticked on Google's page:\n  "
+                 + "\n  ".join(missing) + "\nRun this again and tick every box.")
+
     # Catch a sign-in Colab rejects now, not later in a workflow.
-    sessions = Client(Prod(), AuthorizedSession(creds)).list_assignments()
+    try:
+        sessions = Client(Prod(), AuthorizedSession(creds)).list_assignments()
+    except ColabRequestError as e:
+        sys.exit(f"Nothing was saved: all permissions were granted, but Colab refused.\n  {e}")
     print(f"Colab accepted the sign-in ({len(sessions)} session(s) running).")
 
     subprocess.run(["gh", "secret", "set", SECRET], input=creds.to_json(), text=True, check=True)
