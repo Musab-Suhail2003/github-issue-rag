@@ -992,3 +992,49 @@ predictable) and deflates precision; the filtered row is the useful task on a
 much smaller, noisier sample. Both are reported because neither alone is honest.
 
 Shipped into the Streamlit UI, where it needs no API key.
+
+---
+
+## Multi-repo step 1 — Flutter ingestion on GitHub Actions (2026-12-29)
+
+The pipeline now takes a repo (`ISSUE_REPO`, settings in `src/repos.py`) and
+fetches on GitHub Actions instead of the laptop. **No retrieval numbers yet:**
+nothing has been encoded or trained for Flutter. The deliverable here is the
+pair count that decides whether training is worth trying.
+
+| | `flutter/flutter` | `microsoft/vscode` |
+|---|---|---|
+| issues since 2024-01-01 | 27,863 | 84,942 |
+| comments stored | 114,414 | 208,753 |
+| marked duplicate | 3,207 | 8,045 |
+| no canonical named | 772 (24.1%) | 4,312 (53.6%) |
+| canonical outside the corpus | **1,077 (33.6%)** | 539 (6.7%) |
+| canonical filed after the duplicate | 52 (1.6%) | 678 (8.4%) |
+| **usable pairs** | **1,306 (40.7%)** | **2,516 (31.3%)** |
+| train / test | 1,044 / 262 | 2,012 / 504 |
+
+Flutter's test split starts 2026-01-19. The compressed snapshot is 47.5MB.
+
+**Extraction is per repo.** Flutter maintainers write prose ("similar to #123, so
+closing as a duplicate") that the vscode patterns miss. The added rule needs a
+comment that says duplicate (or "in favor of"), says closing, and names exactly
+one issue. It supplies 295 of the 1,306 usable pairs. 45 pairs were sampled
+across the patterns (25 from the new rule) and skimmed: nearly all state the
+duplicate outright, one (#154499) looked doubtful. That is a skim, not a measured
+precision.
+
+**Regression check:** rebuilding vscode's test set with the new code gives a
+result identical to the committed `testset.json`, and the oracle still scores 1.0.
+
+**Precision will be worse than vscode's.** With 262 test pairs the standard error
+at recall 0.30 is about ±2.8 points, against ±2.0 at n=504.
+
+**Open decision:** the 1,077 out-of-corpus pairs mostly point to pre-2024 issues.
+Adding only those originals to the searchable corpus would inflate recall, because
+the only old issues present would be known answers. Using them for training only
+avoids that.
+
+**Failure worth remembering:** the first full run fetched everything and then lost
+it. Files in the Hugging Face cache are read-only, `shutil.copy` copies that mode,
+and the later dump could not overwrite the file. The smoke test missed it because
+it started with no snapshot to restore. Test the second run, not just the first.
