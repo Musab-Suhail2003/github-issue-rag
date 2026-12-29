@@ -1,0 +1,146 @@
+# Score the original model and the VS Code fine-tune on another repo, before
+# training on it. GitHub runs the database and the eval, Colab only encodes.
+# Colab gets issue text and returns vectors: no token is ever sent there.
+name: Baseline
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository (must be in src/repos.py)
+        type: choice
+        options: [flutter/flutter]
+      limit:
+        description: Encode only N issues, to test the plumbing (blank = all)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One Colab session at a time.
+concurrency:
+  group: colab
+
+env:
+  ISSUE_REPO: ${{ inputs.repo }}
+  LIMIT: ${{ inputs.limit }}
+  SESSION: gha-encode
+  DB_HOST: 127.0.0.1
+  DB_PORT: "3306"
+  DB_NAME: issue_rag
+  DB_USER: root
+  DB_PASSWORD: ci
+  # key in the embeddings table | model | which text it reads
+  RUNS: |
+    bge-small-en-v1.5|BAAI/bge-small-en-v1.5|raw
+    bge-small-en-v1.5-clean|BAAI/bge-small-en-v1.5|clean
+    bge-small-ft-hardneg|Musab6969/bge-small-vscode-dup-hardneg|clean
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      mariadb:
+        image: mariadb:12.3
+        env:
+          MARIADB_ROOT_PASSWORD: ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          grep -E '^(requests|python-dotenv|PyMySQL|huggingface-hub|numpy)==' requirements.txt > ci.txt
+          pip install -q -r ci.txt
+          # Own environment, so its dependencies cannot change our pinned ones.
+          python -m venv /tmp/colab && /tmp/colab/bin/pip install -q google-colab-cli==0.8.1
+
+      - name: Restore snapshot
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          DB=$(python -c "from src import repos; print(repos.current().db_name or 'issue_rag')")
+          docker exec "$DB_CONTAINER" mariadb -uroot -pci -e \
+            "CREATE DATABASE IF NOT EXISTS $DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+          python scripts/snapshot.py load
+          gunzip -c db.sql.gz | docker exec -i "$DB_CONTAINER" \
+            mariadb -uroot -pci --default-character-set=utf8mb4 --max-allowed-packet=64M "$DB"
+          python -m src.db --init
+
+      - name: Export texts
+        run: |
+          set -euo pipefail
+          python -m src.embed --export-texts raw.jsonl.gz ${LIMIT:+--limit "$LIMIT"}
+          python -m src.embed --export-texts clean.jsonl.gz --clean ${LIMIT:+--limit "$LIMIT"}
+
+      - name: Encode on Colab
+        timeout-minutes: 60
+        env:
+          COLAB_TOKEN: ${{ secrets.COLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          colab() { /tmp/colab/bin/colab "$@" 2> >(grep -v 'OS keyring' >&2); }
+          mkdir -p ~/.config/colab-cli
+          (umask 077; printf '%s' "$COLAB_TOKEN" > ~/.config/colab-cli/token.json)
+          colab new -s "$SESSION" --gpu T4 </dev/null
+          for f in src/embed.py raw.jsonl.gz clean.jsonl.gz; do
+            colab upload -s "$SESSION" "$f" "/content/$(basename "$f")" </dev/null
+          done
+          while IFS='|' read -r key model text; do
+            [ -n "$key" ] || continue
+            echo "== $key"
+            printf '%s\n' \
+              "!cd /content && python embed.py --encode $text.jsonl.gz -o out/$key --model $model 2>&1" \
+              "assert _exit_code == 0, 'encoding failed'" \
+              | colab exec -s "$SESSION" --timeout 600
+            mkdir -p "vectors/$key"
+            shards=$(python -c "import gzip,sys; n=sum(1 for _ in gzip.open(sys.argv[1])); print(-(-n//10000))" "$text.jsonl.gz")
+            for i in $(seq -f %05g 0 $((shards - 1))); do
+              for kind in ids emb; do
+                colab download -s "$SESSION" "/content/out/$key/${kind}_$i.npy" \
+                  "vectors/$key/${kind}_$i.npy" </dev/null
+              done
+            done
+          done <<< "$RUNS"
+
+      - name: Release the GPU
+        if: always()
+        run: /tmp/colab/bin/colab stop -s "$SESSION" </dev/null || true
+
+      - name: Score
+        run: |
+          set -euo pipefail
+          while IFS='|' read -r key model text; do
+            [ -n "$key" ] || continue
+            python -m src.embed --import-vectors "vectors/$key" --model-key "$key"
+            # A lost shard would lower recall without any error.
+            python - "$key" "$text.jsonl.gz" <<'PY'
+          import gzip, sys
+          from src import db
+          want = sum(1 for _ in gzip.open(sys.argv[2]))
+          with db.cursor(db.connect()) as cur:
+              cur.execute("SELECT COUNT(*) FROM embeddings WHERE model_name=%s", (sys.argv[1],))
+              have = cur.fetchone()[0]
+          assert have == want, f"{sys.argv[1]}: {have} vectors for {want} texts"
+          PY
+          done <<< "$RUNS"
+          { python -m src.eval; python -m src.retrieve; python scripts/compare.py; } | tee scores.txt
+          { echo "## $ISSUE_REPO"; echo '```'; cat scores.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Kept so the numbers can be rechecked without a GPU.
+      - name: Save vectors
+        if: inputs.limit == ''
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          hf upload Musab6969/issue-rag-snapshots vectors "${ISSUE_REPO/\//_}/vectors" \
+            --repo-type dataset
