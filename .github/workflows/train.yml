@@ -1,0 +1,178 @@
+# Train on a repo's own duplicates, with and without the training-only pairs, and
+# score both against the original model. GitHub holds the data and mines the hard
+# negatives; Colab trains and encodes. No token is ever sent to Colab.
+name: Train
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository (must be in src/repos.py)
+        type: choice
+        options: [flutter/flutter]
+      limit:
+        description: Encode only N issues, to test the plumbing (blank = all)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One Colab session at a time.
+concurrency:
+  group: colab
+
+env:
+  ISSUE_REPO: ${{ inputs.repo }}
+  LIMIT: ${{ inputs.limit }}
+  SESSION: gha-train
+  STORE: Musab6969/issue-rag-snapshots
+  DB_HOST: 127.0.0.1
+  DB_PORT: "3306"
+  DB_NAME: issue_rag
+  DB_USER: root
+  DB_PASSWORD: ci
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    services:
+      mariadb:
+        image: mariadb:12.3
+        env:
+          MARIADB_ROOT_PASSWORD: ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          grep -E '^(requests|python-dotenv|PyMySQL|huggingface-hub|numpy)==' requirements.txt > ci.txt
+          pip install -q -r ci.txt
+          # Own environment, so its dependencies cannot change our pinned ones.
+          python -m venv /tmp/colab && /tmp/colab/bin/pip install -q google-colab-cli==0.8.1
+
+      - name: Restore snapshot
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          echo "FOLDER=${ISSUE_REPO/\//_}" >> "$GITHUB_ENV"
+          DB=$(python -c "from src import repos; print(repos.current().db_name or 'issue_rag')")
+          docker exec "$DB_CONTAINER" mariadb -uroot -pci -e \
+            "CREATE DATABASE IF NOT EXISTS $DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+          python scripts/snapshot.py load
+          gunzip -c db.sql.gz | docker exec -i "$DB_CONTAINER" \
+            mariadb -uroot -pci --default-character-set=utf8mb4 --max-allowed-packet=64M "$DB"
+          python -m src.db --init
+
+      # Fetched once, then frozen like the test set.
+      - name: Training-only pairs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -m src.extra_pairs 2>&1 | grep -v '! partial'
+          FILE=$(python -c "from src import repos; print(repos.current().extra_path)")
+          hf upload "$STORE" "$FILE" "$FOLDER/extra_pairs.json" --repo-type dataset
+
+      - name: Export training data
+        run: |
+          set -euo pipefail
+          python -m src.embed --export-texts clean.jsonl.gz --clean ${LIMIT:+--limit "$LIMIT"}
+          python -m src.finetune --export-pairs pairs-ft.jsonl.gz
+          python -m src.finetune --export-pairs pairs-ft-extra.jsonl.gz --extra
+
+      # The recipe of notebooks 02 and 03, once per version: train on pairs, use
+      # that model to mine hard negatives, then train the original again on those.
+      - name: Train and encode
+        timeout-minutes: 120
+        env:
+          COLAB_TOKEN: ${{ secrets.COLAB_TOKEN }}
+        run: |
+          set -euo pipefail
+          colab() { /tmp/colab/bin/colab "$@" 2> >(grep -v 'OS keyring' >&2); }
+          up() { colab upload -s "$SESSION" "$1" "/content/$(basename "$1")" </dev/null; }
+          down() { colab download -s "$SESSION" "/content/$1" "$2" </dev/null; }
+          remote() {
+            printf '%s\n' "!cd /content && $1 2>&1" "assert _exit_code == 0, 'command failed'" \
+              | colab exec -s "$SESSION" --timeout 900
+          }
+          want=$(python -c "import gzip; print(sum(1 for _ in gzip.open('clean.jsonl.gz')))")
+
+          encode() {  # key, model, extra arguments
+            echo "== encode $1"
+            remote "python embed.py --encode clean.jsonl.gz -o out/$1 --model $2 ${3:-}"
+            mkdir -p "vectors/$1"
+            local i kind
+            for i in $(seq -f %05g 0 $(( (want - 1) / 10000 ))); do
+              for kind in ids emb; do
+                down "out/$1/${kind}_$i.npy" "vectors/$1/${kind}_$i.npy"
+              done
+            done
+            # A lost shard would lower recall without any error.
+            python -m src.embed --import-vectors "vectors/$1" --model-key "$1" | tee import.txt
+            grep -q "^imported $want\." <(sed 's/,//g' import.txt)
+          }
+
+          mkdir -p ~/.config/colab-cli models
+          (umask 077; printf '%s' "$COLAB_TOKEN" > ~/.config/colab-cli/token.json)
+          colab new -s "$SESSION" --gpu T4 </dev/null
+          for f in src/embed.py src/finetune.py clean.jsonl.gz pairs-ft.jsonl.gz pairs-ft-extra.jsonl.gz; do up "$f"; done
+
+          # The trained models read 256 tokens, the original 512. This separates
+          # the effect of training from the effect of reading less.
+          encode base-256 BAAI/bge-small-en-v1.5 "--max-seq 256"
+
+          for v in ft ft-extra; do
+            flag=""; if [ "$v" = ft-extra ]; then flag="--extra"; fi
+            echo "== train $v on pairs"
+            remote "python finetune.py --train pairs-$v.jsonl.gz -o $v-pairs --holdout 0"
+            encode "$v-pairs" "$v-pairs"
+            python -m src.finetune --mine-negatives "triplets-$v.jsonl.gz" --model-key "$v-pairs" $flag
+            up "triplets-$v.jsonl.gz"
+            echo "== train $v on hard negatives"
+            remote "python finetune.py --train triplets-$v.jsonl.gz -o $v-hardneg --holdout 0 --epochs 2 --batch-size 16 --max-seq 256"
+            encode "$v-hardneg" "$v-hardneg"
+
+            # Sent in pieces because one 130MB response is easy to lose.
+            remote "tar cf $v.tar $v-hardneg && split -b 20m -d -a 2 $v.tar $v.part. && sha256sum $v.tar && echo PIECES=\$(ls $v.part.* | wc -l)" | tee pack.txt
+            pieces=$(tr -d '\r' < pack.txt | grep -oP '^PIECES=\K\d+')
+            for i in $(seq -f %02g 0 $((pieces - 1))); do down "$v.part.$i" "$v.part.$i"; done
+            cat "$v".part.* > "$v.tar"
+            grep -q "$(sha256sum "$v.tar" | cut -d' ' -f1)" pack.txt
+            tar xf "$v.tar" -C models
+          done
+
+      - name: Release the GPU
+        if: always()
+        run: /tmp/colab/bin/colab stop -s "$SESSION" </dev/null || true
+
+      # Before scoring, so a scoring mistake cannot lose the GPU work.
+      - name: Save models and vectors
+        if: inputs.limit == ''
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          hf upload "$STORE" vectors "$FOLDER/vectors" --repo-type dataset
+          hf upload "$STORE" models "$FOLDER/models" --repo-type dataset
+
+      - name: Score
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          hf download "$STORE" --repo-type dataset --include "$FOLDER/vectors/bge-small-en-v1.5/*" --local-dir baseline
+          python -m src.embed --import-vectors "baseline/$FOLDER/vectors/bge-small-en-v1.5" --model-key bge-small-en-v1.5
+          python scripts/compare.py bge-small-en-v1.5 base-256 ft-hardneg ft-extra-hardneg | tee scores.txt
+          python scripts/compare.py ft-pairs ft-extra-pairs | tee -a scores.txt
+          { echo "## $ISSUE_REPO"; echo '```'; cat scores.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -2,8 +2,8 @@
 
     ISSUE_REPO=flutter/flutter python scripts/compare.py [model_key ...]
 
-src.retrieve prints the scores. This says whether a difference is more than luck,
-and lists the queries that changed, for NOTES.md.
+Scores each model, says whether a difference is more than luck, and lists queries
+that changed, for NOTES.md.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src import db  # noqa: E402
-from src.eval import _query_rows  # noqa: E402
+from src.eval import _query_rows, evaluate, format_result  # noqa: E402
 from src.retrieve import PrecomputedEncoder, VectorRetriever  # noqa: E402
 from src.testset import load  # noqa: E402
 
@@ -34,6 +34,7 @@ def ranks(conn, key: str, pairs, rows) -> dict[int, int | None]:
     """{duplicate: rank of its canonical, or None if below DEPTH}"""
     retriever = VectorRetriever(conn, PrecomputedEncoder.for_issues(
         conn, [d for d, _ in pairs], key), key)
+    print(format_result(key, evaluate(retriever, pairs)))
     out = {}
     for dup, canonical in pairs:
         text, created = rows[dup]

@@ -32,7 +32,14 @@ NEG_RANK_LO, NEG_RANK_HI = 5, 60
 NEGS_PER_ANCHOR = 3
 
 
-def export_pairs(conn, path: Path) -> int:
+def add_extra(extra: list[dict] | None, pairs: list, text: dict) -> None:
+    """Append training-only pairs in place. text maps number -> (title, body)."""
+    for r in extra or []:
+        pairs.append((r["duplicate"], r["canonical"]))
+        text[r["canonical"]] = (r["title"], r["body"])
+
+
+def export_pairs(conn, path: Path, extra: list[dict] | None = None) -> int:
     """Write {"a": duplicate_text, "p": canonical_text} for the train split.
 
     Uses cleaned text, since stage 6a measured that as better for dense
@@ -43,6 +50,8 @@ def export_pairs(conn, path: Path) -> int:
     from src.testset import load  # noqa: PLC0415
 
     pairs = load("train")
+    outside: dict[int, tuple] = {}
+    add_extra(extra, pairs, outside)
     wanted = {n for pair in pairs for n in pair}
     placeholders = ",".join(["%s"] * len(wanted))
     with db.cursor(conn) as cur:
@@ -52,6 +61,7 @@ def export_pairs(conn, path: Path) -> int:
         )
         text = {n: db.issue_text(t, b, MAX_CHARS, clean=True)
                 for n, t, b in cur.fetchall()}
+    text |= {n: db.issue_text(t, b, MAX_CHARS, clean=True) for n, (t, b) in outside.items()}
 
     written = 0
     with gzip.open(path, "wt", encoding="utf-8") as fh:
@@ -66,7 +76,8 @@ def export_pairs(conn, path: Path) -> int:
     return written
 
 
-def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT) -> int:
+def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT,
+                   extra: list[dict] | None = None) -> int:
     """Write {"a":.., "p":.., "n":..} triplets with hard negatives.
 
     A hard negative is a near neighbour of the anchor that is not its canonical.
@@ -82,6 +93,8 @@ def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT) -> int:
     from src.testset import load  # noqa: PLC0415
 
     pairs = load("train")
+    outside: dict[int, tuple] = {}
+    add_extra(extra, pairs, outside)
 
     numbers, dates, blobs = [], [], []
     with db.cursor(conn) as cur:
@@ -104,7 +117,7 @@ def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT) -> int:
 
     # False-negative guard. If A and B are both duplicates of C then A and B are
     # duplicates of each other, so B must never be mined as a negative for A.
-    all_pairs = load(None)
+    all_pairs = load(None) + [(r["duplicate"], r["canonical"]) for r in extra or []]
     by_canonical: dict[int, set[int]] = {}
     canonical_of: dict[int, int] = {}
     for d, c in all_pairs:
@@ -114,6 +127,8 @@ def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT) -> int:
     with db.cursor(conn) as cur:
         cur.execute("SELECT number, title, body, created_at FROM issues")
         meta = {n: (t_, b_, c_) for n, t_, b_, c_ in cur.fetchall()}
+    # Positives only. Negatives come from the vectors, which hold no outside issue.
+    meta |= {n: (t_, b_, None) for n, (t_, b_) in outside.items()}
 
     written = 0
     with gzip.open(path, "wt", encoding="utf-8") as fh:
@@ -157,10 +172,14 @@ def mine_negatives(conn, path: Path, model_key: str = MODEL_KEY_FT) -> int:
 
 
 def train(pairs_path: Path, out_dir: Path, epochs: int = 3,
-          batch_size: int = 32, lr: float = 2e-5, holdout: int = 150) -> None:
+          batch_size: int = 32, lr: float = 2e-5, holdout: int = 150,
+          max_seq: int | None = None) -> None:
     """Fine-tune with MultipleNegativesRankingLoss. Colab-side; needs torch."""
+    import os  # noqa: PLC0415
     import random  # noqa: PLC0415
 
+    os.environ["WANDB_DISABLED"] = "true"  # or it can stop and ask for a login
+    import torch  # noqa: PLC0415
     from sentence_transformers import (InputExample, SentenceTransformer,  # noqa: PLC0415
                                        losses)
     from sentence_transformers.evaluation import (  # noqa: PLC0415
@@ -170,12 +189,16 @@ def train(pairs_path: Path, out_dir: Path, epochs: int = 3,
     with gzip.open(pairs_path, "rt", encoding="utf-8") as fh:
         rows = [json.loads(line) for line in fh]
     random.Random(0).shuffle(rows)
+    random.seed(0)
+    torch.manual_seed(0)  # GPU training still drifts slightly between runs
     val, train_rows = rows[:holdout], rows[holdout:]
     triplets = "n" in rows[0]
     print(f"{len(train_rows)} train examples ({'triplets' if triplets else 'pairs'}), "
           f"{len(val)} held out")
 
     model = SentenceTransformer(MODEL_ID)
+    if max_seq:
+        model.max_seq_length = max_seq
     examples = [InputExample(texts=[r["a"], r["p"], r["n"]] if triplets
                              else [r["a"], r["p"]]) for r in train_rows]
     loader = DataLoader(examples, shuffle=True, batch_size=batch_size,
@@ -191,7 +214,7 @@ def train(pairs_path: Path, out_dir: Path, epochs: int = 3,
     evaluator = EmbeddingSimilarityEvaluator(
         [r["a"] for r in val], [r["p"] for r in val], [1.0] * len(val),
         name="heldout",
-    )
+    ) if val else None
 
     out_dir.mkdir(parents=True, exist_ok=True)
     model.fit(
@@ -203,7 +226,8 @@ def train(pairs_path: Path, out_dir: Path, epochs: int = 3,
         output_path=str(out_dir),
         show_progress_bar=True,
     )
-    print(f"saved to {out_dir}")
+    model.save(str(out_dir))  # fit() may keep an earlier checkpoint instead
+    print(f"saved to {out_dir}, reads {model.max_seq_length} tokens")
 
 
 def main() -> None:
@@ -216,22 +240,34 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--max-seq", type=int, help="tokens the model reads")
+    ap.add_argument("--holdout", type=int, default=150)
+    ap.add_argument("--model-key", default=MODEL_KEY_FT,
+                    help="vectors to mine negatives from")
+    ap.add_argument("--extra", action="store_true",
+                    help="add the training-only pairs from extra_pairs.py")
     args = ap.parse_args()
 
     if args.train:
-        train(Path(args.train), Path(args.out), args.epochs, args.batch_size, args.lr)
+        train(Path(args.train), Path(args.out), args.epochs, args.batch_size, args.lr,
+              args.holdout, args.max_seq)
         return
 
     from src import db  # noqa: PLC0415
 
+    extra = None
+    if args.extra:
+        from src import extra_pairs  # noqa: PLC0415
+        extra = extra_pairs.load()
+
     conn = db.connect()
     try:
         if args.mine_negatives:
-            n = mine_negatives(conn, Path(args.mine_negatives))
+            n = mine_negatives(conn, Path(args.mine_negatives), args.model_key, extra)
             mb = Path(args.mine_negatives).stat().st_size / 1048576
             print(f"mined {n:,} triplets -> {args.mine_negatives} ({mb:.1f} MB)")
         elif args.export_pairs:
-            n = export_pairs(conn, Path(args.export_pairs))
+            n = export_pairs(conn, Path(args.export_pairs), extra)
             mb = Path(args.export_pairs).stat().st_size / 1048576
             print(f"exported {n:,} training pairs -> {args.export_pairs} ({mb:.1f} MB)")
         else:

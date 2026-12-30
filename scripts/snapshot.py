@@ -26,7 +26,8 @@ DUMP = repos.ROOT / "db.sql.gz"
 
 def files(repo: repos.Repo) -> dict[str, Path]:
     folder = f"{repo.owner}_{repo.name}"
-    return {f"{folder}/db.sql.gz": DUMP, f"{folder}/testset.json": repo.testset_path}
+    return {f"{folder}/db.sql.gz": DUMP, f"{folder}/testset.json": repo.testset_path,
+            f"{folder}/extra_pairs.json": repo.extra_path}
 
 
 def main() -> None:

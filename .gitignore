@@ -32,3 +32,6 @@ issue-rag-notes.pdf
 
 # database dump moved by scripts/snapshot.py
 db.sql.gz
+
+# training-only pairs from src/extra_pairs.py, kept on Hugging Face
+extra_pairs_*.json

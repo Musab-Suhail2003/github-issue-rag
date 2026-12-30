@@ -44,6 +44,11 @@ class Repo:
             return ROOT / "testset.json"
         return ROOT / f"testset_{self.owner}_{self.name}.json"
 
+    @property
+    def extra_path(self) -> Path:
+        """Training-only pairs, see extra_pairs.py."""
+        return ROOT / f"extra_pairs_{self.owner}_{self.name}.json"
+
 
 REPOS = {r.slug: r for r in (
     Repo("microsoft/vscode", ("*duplicate",), corpus_est=84_877),

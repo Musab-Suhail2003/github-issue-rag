@@ -74,7 +74,7 @@ def export_texts(conn, path: Path, limit: int | None = None,
 
 
 def encode(texts_path: Path, out_dir: Path, batch_size: int = 64,
-           model_id: str = MODEL_ID) -> None:
+           model_id: str = MODEL_ID, max_seq: int | None = None) -> None:
     """GPU/CPU encode. The only mode that needs torch.
 
     model_id can be a Hub name or a local directory, which is how the stage 5b
@@ -88,6 +88,8 @@ def encode(texts_path: Path, out_dir: Path, batch_size: int = 64,
         print(f"resuming: {len(done)} shard(s) already present", file=sys.stderr)
 
     model = SentenceTransformer(model_id)
+    if max_seq:
+        model.max_seq_length = max_seq
     print(f"{model_id} loaded, device={model.device}, "
           f"max_seq_length={model.max_seq_length}", file=sys.stderr)
 
@@ -162,13 +164,15 @@ def main() -> None:
     ap.add_argument("--limit", type=int, help="export only N issues (smoke test)")
     ap.add_argument("--model", default=MODEL_ID,
                     help="Hub id or local dir (e.g. the stage 5b fine-tune)")
+    ap.add_argument("--max-seq", type=int, help="override how many tokens the model reads")
     ap.add_argument("--model-key", help="model_name to store under in the DB")
     ap.add_argument("--clean", action="store_true",
                     help="strip template boilerplate; uses the -clean model key")
     args = ap.parse_args()
 
     if args.encode:
-        encode(Path(args.encode), Path(args.out), args.batch_size, args.model)
+        encode(Path(args.encode), Path(args.out), args.batch_size, args.model,
+               args.max_seq)
         return
 
     from src import db  # noqa: PLC0415
