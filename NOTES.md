@@ -1038,3 +1038,56 @@ avoids that.
 it. Files in the Hugging Face cache are read-only, `shutil.copy` copies that mode,
 and the later dump could not overwrite the file. The smoke test missed it because
 it started with no snapshot to restore. Test the second run, not just the first.
+
+---
+
+## Multi-repo step 2 — unattended Colab, and the Flutter baseline (2026-12-30)
+
+**GitHub Actions can start a Colab GPU with nobody signed in.** `colab-check.yml`
+got a Tesla T4 in about 4.5 minutes and kept it busy for 10 minutes without being
+cut off (run 52547177977). That is one pass, not a guarantee: Colab's FAQ says free
+sessions that bypass the notebook UI may be ended without warning. The tool is
+pinned at 0.8.1 because 1.0 changes the sign-in and needs a Google Cloud project.
+
+`baseline.yml` then encoded all 27,863 Flutter issues three ways and scored them
+(run 52610266987, 14 minutes in total, about 12 of them on the Colab step). Colab
+receives issue text and returns vectors. It is never sent a token.
+
+| Flutter, n=262 | recall@1 | recall@5 | recall@10 | MRR | recall@100 |
+|---|---|---|---|---|---|
+| random (floor) | 0.0000 | 0.0000 | 0.0000 | 0.0000 | |
+| **bge-small, raw text** | **0.3359** | **0.5458** | **0.6603** | 0.4293 | 0.9237 |
+| bge-small, VS Code clean-up | 0.3359 | 0.5420 | 0.6603 | **0.4300** | **0.9313** |
+| VS Code fine-tune (cleaned text) | 0.3206 | 0.5000 | 0.5916 | 0.3987 | 0.8855 |
+
+p50 search time 0.8ms (exact numpy, excludes encoding the query).
+
+| recall@10, McNemar exact | gained | lost | p |
+|---|---|---|---|
+| raw -> cleaned | 3 | 3 | 1.0000 |
+| raw -> VS Code fine-tune | 11 | 29 | **0.0064** |
+| cleaned -> VS Code fine-tune | 9 | 27 | **0.0039** |
+
+**The VS Code fine-tune does not transfer.** It gained 6.2 points on VS Code and
+loses 6.9 on Flutter. One confound: it reads 256 tokens and the original reads 512,
+so part of the loss may be truncation, not what it learned. Not separated yet.
+
+**The VS Code clean-up does nothing here.** Its patterns target VS Code's template.
+
+**Do not compare 0.66 with VS Code's 0.28.** Different corpus size (28k against
+85k), different maintainers and different extraction rules.
+
+**Room left for training:** 27 points of recall sit at ranks 11-100, so the right
+issue is usually nearby but ranked too low. The standard error is about 2.9 points,
+so only a gain of several points would be detectable at this test size.
+
+Examples, original -> VS Code fine-tune:
+
+- lost: #181944 `[tool_crash] _TypeError ... currentPackageConfig` -> #153238, rank 6 -> 38
+- lost: #182443 `Crash in FlutterMacOS ... fml::Utf16ToUtf...` -> #181759 (RTL emoji
+  bug), rank 10 -> below 100
+- gained: #183244 `Flutter Web still show old website` -> #149031 (web cache
+  invalidation), rank 21 -> 4
+
+`scripts/compare.py` produces the p-values and examples. Run on VS Code it gives the
+published result exactly: 0.2778 -> 0.3393, 58 gained, 27 lost, p = 0.0010.
