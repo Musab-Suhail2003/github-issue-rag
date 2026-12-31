@@ -1091,3 +1091,75 @@ Examples, original -> VS Code fine-tune:
 
 `scripts/compare.py` produces the p-values and examples. Run on VS Code it gives the
 published result exactly: 0.2778 -> 0.3393, 58 gained, 27 lost, p = 0.0010.
+
+---
+
+## Multi-repo step 3 — training on Flutter (2027-01-01)
+
+`train.yml` runs the VS Code recipe on Flutter with nothing on the laptop (run
+53031482394, 50 minutes, 48 of them on the Colab step): train on pairs, mine hard
+negatives with that model, then train the original again on the triplets. Two
+versions: Flutter's own pairs, and those plus 1,009 training-only pairs whose
+original predates the corpus (`src/extra_pairs.py`).
+
+| Flutter, n=262 | trained on | recall@1 | recall@5 | recall@10 | MRR | recall@100 |
+|---|---|---|---|---|---|---|
+| bge-small, 512 tokens | nothing | 0.3359 | 0.5458 | 0.6565 | 0.4291 | 0.9237 |
+| bge-small, 256 tokens | nothing | 0.3244 | 0.5305 | 0.6603 | 0.4250 | 0.9313 |
+| pairs only | 1,043 pairs | 0.3321 | 0.5802 | 0.6832 | 0.4422 | **0.9542** |
+| pairs only + extra | 2,052 pairs | 0.3359 | 0.5725 | 0.6947 | 0.4376 | 0.9427 |
+| **hard negatives** | 3,109 triplets | 0.3282 | **0.5954** | **0.7099** | 0.4462 | 0.9198 |
+| hard negatives + extra | 6,104 triplets | **0.3359** | 0.5878 | 0.6832 | **0.4480** | 0.9275 |
+
+Batch 32, 3 epochs, 512 tokens for pairs. Batch 16, 2 epochs, 256 tokens for hard
+negatives. lr 2e-5, seed 0, no holdout. The bge-small 512 row reads raw text, the
+others cleaned text (step 2 found no difference).
+
+| recall@10, McNemar exact | gained | lost | p |
+|---|---|---|---|
+| original (512) -> hard negatives | 26 | 12 | **0.0336** |
+| original (256) -> hard negatives | 19 | 6 | **0.0146** |
+| original (512) -> hard negatives + extra | 22 | 15 | 0.3240 |
+| hard negatives -> hard negatives + extra | 5 | 12 | 0.1435 |
+| original (512) -> original (256) | 15 | 14 | 1.0000 |
+
+**Training on the repo's own duplicates helps: recall@10 0.6565 -> 0.7099.** The
+evidence is weaker than for VS Code (p = 0.0016). Two versions were tested, and
+doubling p for that gives 0.067 against the 512-token original and 0.029 against
+the 256-token one. It is also a single training seed, and at least three of the
+gains share one original (#178151), so they are not independent.
+
+**The gain is in ranks 2-10, not rank 1.** Recall@1 did not improve.
+
+**The extra pairs did not help.** They doubled the data and the hard-negative
+version scored lower, though not significantly. Not worth the added step.
+
+**Reading 256 tokens instead of 512 costs nothing overall.** That removes the
+confound left open in step 2: the VS Code model's drop on Flutter comes from what
+it learned, not from truncation.
+
+- gained: #181384 `Flutter Bible App` -> #178151 (`DartDevelopmentServiceException`),
+  rank 23 -> 2
+- gained: #181714 `Video playback fails with Video Codec Error` -> #166481, rank
+  49 -> 10 (against the 256-token original)
+- lost: #183978 `Unable to migrate flutter project to swift package manager` ->
+  #183029 `Swift Package Manager error`, rank 7 -> 27
+
+### Correction: tied similarities were ordered by chance
+
+The original model scored 0.6603 in one run and 0.6565 in the next on the same
+vectors. Issues with identical text (Flutter's auto-generated crash reports) tie,
+and nothing fixed their order. Six test answers are tied, which allows anything
+from 0.6565 to 0.6603. `VectorRetriever` now rescores the top candidates exactly
+and puts the oldest first. Step 2's table predates this, so its Flutter numbers can
+be off by about one query.
+
+VS Code under the new rule, n=504:
+
+| | recall@1 | recall@5 | recall@10 | MRR |
+|---|---|---|---|---|
+| raw baseline | 0.1290 | 0.2123 | 0.2778 | 0.1663 |
+| fine-tuned + hard negatives | 0.1369 | 0.2758 | **0.3373** | 0.1951 |
+
+58 gained, 28 lost, p = 0.0016. It was 0.3393, 58/27, p = 0.0010. The README, the
+manifest and the app still show 0.3393.
