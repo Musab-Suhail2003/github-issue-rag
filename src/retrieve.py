@@ -121,9 +121,14 @@ class VectorRetriever:
         # Vectors are L2-normalised, so the dot product is already cosine.
         sims = self.matrix[:cutoff] @ q
         k = min(n, cutoff)
-        # argpartition finds the top k in O(N); sorting all 85k would be wasteful.
-        top = np.argpartition(-sims, k - 1)[:k]
-        top = top[np.argsort(-sims[top])]
+        # partition finds the k-th best in O(N); sorting all 85k would be wasteful.
+        kth = np.partition(sims, cutoff - k)[cutoff - k]
+        near = np.flatnonzero(sims >= kth - 1e-5)
+        # Issues with identical text tie, and float32 noise orders them differently
+        # on different CPUs. Rescore exactly, then break ties oldest first: rows are
+        # in date order and the sort is stable.
+        exact = np.round(self.matrix[near].astype(np.float64) @ q.astype(np.float64), 6)
+        top = near[np.argsort(-exact, kind="stable")[:k]]
         return [int(self.numbers[i]) for i in top]
 
 
