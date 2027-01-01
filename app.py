@@ -193,7 +193,7 @@ query = st.text_area(
     placeholder=cfg["example"],
 )
 
-col1, col2 = st.columns([1, 6])
+col1, col2 = st.columns([1, 4])
 go = col1.button("Find duplicates", type="primary")
 clean = col2.checkbox("Strip template boilerplate", value=True,
                       help=cfg["clean_help"])
@@ -226,6 +226,8 @@ if go and query.strip():
                 bits.append(reason)
             st.caption(" · ".join(bits) + (f" · {labels}" if labels else ""))
             if snippet:
+                # One plain line, or a template's "### Steps" renders as a huge heading.
+                snippet = " ".join(re.sub(r"^#+ ", "", snippet, flags=re.M).split())
                 st.markdown(
                     f"<div style='opacity:.75;font-size:.9em'>{html.escape(snippet[:320])}…</div>",
                     unsafe_allow_html=True)
