@@ -29,6 +29,11 @@ class Repo:
     # Accept "closing this as a duplicate" when the comment names one issue.
     # Off unless the matches have been read by hand for that repo.
     closing_single_ref: bool = False
+    # What scripts/export.py publishes for the app.
+    model_key: str = ""            # the winning model's name in the embeddings table
+    hub_model: str = ""            # public model repo
+    artifact_repo: str = ""        # public dataset the app reads
+    trained_pairs: int = 0         # duplicate pairs the model was trained on
 
     @property
     def owner(self) -> str:
@@ -45,15 +50,26 @@ class Repo:
         return ROOT / f"testset_{self.owner}_{self.name}.json"
 
     @property
+    def artifacts_dir(self) -> Path:
+        out = ROOT / "artifacts"
+        return out if self.slug == DEFAULT else out / f"{self.owner}_{self.name}"
+
+    @property
     def extra_path(self) -> Path:
         """Training-only pairs, see extra_pairs.py."""
         return ROOT / f"extra_pairs_{self.owner}_{self.name}.json"
 
 
 REPOS = {r.slug: r for r in (
-    Repo("microsoft/vscode", ("*duplicate",), corpus_est=84_877),
+    Repo("microsoft/vscode", ("*duplicate",), corpus_est=84_877,
+         model_key="bge-small-ft-hardneg",
+         hub_model="Musab6969/bge-small-vscode-dup-hardneg",
+         artifact_repo="Musab6969/vscode-issue-rag-artifacts", trained_pairs=2_000),
     Repo("flutter/flutter", ("r: duplicate",), db_name="issue_rag_flutter",
-         corpus_est=27_838, closing_single_ref=True),
+         corpus_est=27_838, closing_single_ref=True,
+         model_key="ft-hardneg",
+         hub_model="Musab6969/bge-small-flutter-dup-hardneg",
+         artifact_repo="Musab6969/flutter-issue-rag-artifacts", trained_pairs=1_043),
 )}
 
 

@@ -1,0 +1,82 @@
+# Build the app's files for a repo and, if asked, publish them with its model.
+# Needs the model and vectors that train.yml saved. No GPU.
+name: Export
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: Repository (must be in src/repos.py)
+        type: choice
+        options: [flutter/flutter]
+      publish:
+        description: Upload the files and the model PUBLICLY to Hugging Face
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  ISSUE_REPO: ${{ inputs.repo }}
+  STORE: Musab6969/issue-rag-snapshots
+  DB_HOST: 127.0.0.1
+  DB_PORT: "3306"
+  DB_NAME: issue_rag
+  DB_USER: root
+  DB_PASSWORD: ci
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mariadb:
+        image: mariadb:12.3
+        env:
+          MARIADB_ROOT_PASSWORD: ci
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          grep -E '^(requests|python-dotenv|PyMySQL|huggingface-hub|numpy)==' requirements.txt > ci.txt
+          pip install -q -r ci.txt
+
+      - name: Restore snapshot
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          DB_CONTAINER: ${{ job.services.mariadb.id }}
+        run: |
+          set -euo pipefail
+          echo "FOLDER=${ISSUE_REPO/\//_}" >> "$GITHUB_ENV"
+          DB=$(python -c "from src import repos; print(repos.current().db_name or 'issue_rag')")
+          docker exec "$DB_CONTAINER" mariadb -uroot -pci -e \
+            "CREATE DATABASE IF NOT EXISTS $DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+          python scripts/snapshot.py load
+          gunzip -c db.sql.gz | docker exec -i "$DB_CONTAINER" \
+            mariadb -uroot -pci --default-character-set=utf8mb4 --max-allowed-packet=64M "$DB"
+          python -m src.db --init
+
+      - name: Export
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          KEY=$(python -c "from src import repos; print(repos.current().model_key)")
+          hf download "$STORE" --repo-type dataset --local-dir saved \
+            --include "$FOLDER/vectors/$KEY/*" --include "$FOLDER/models/$KEY/*"
+          python -m src.embed --import-vectors "saved/$FOLDER/vectors/$KEY" --model-key "$KEY"
+          MODEL="saved/$FOLDER/models/$KEY"
+          find "$MODEL" -type f -printf '%P %s\n'
+          ARGS=(); if [ "$PUBLISH" = true ]; then ARGS+=(--publish "$MODEL"); fi
+          python scripts/export.py --out out "${ARGS[@]}" | tee export.txt
+          sqlite3 out/issues.sqlite "SELECT COUNT(*), SUM(snippet='') FROM issues"
+          { echo "## $ISSUE_REPO"; echo '```'; cat export.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
