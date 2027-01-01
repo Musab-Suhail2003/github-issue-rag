@@ -1,7 +1,9 @@
-# Duplicate issue detection for `microsoft/vscode`
+# Duplicate issue detection for GitHub repositories
 
-Semantic search over **84,942 GitHub issues** that finds existing issues covering
-the same bug as a new one.
+Semantic search over **84,942 `microsoft/vscode` issues** that finds existing issues
+covering the same bug as a new one. The same pipeline, retrained, also covers
+**27,863 `flutter/flutter` issues** ([results](#a-second-repository-flutter)).
+Everything else below is about VS Code.
 
 The point of this project is not that it does retrieval — it is that **every
 claim in it is measured**. Ground truth comes from maintainer-marked duplicates,
@@ -18,11 +20,11 @@ of the seven things I tried made results *worse*, and those are in the table too
 | | recall@1 | recall@5 | recall@10 | MRR |
 |---|---|---|---|---|
 | random baseline | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
-| off-the-shelf embeddings | 0.1230 | 0.2123 | 0.2778 | 0.1627 |
-| **final system** | **0.1329** | **0.2778** | **0.3393** | **0.1941** |
+| off-the-shelf embeddings | 0.1290 | 0.2123 | 0.2778 | 0.1663 |
+| **final system** | **0.1369** | **0.2758** | **0.3373** | **0.1951** |
 
-**+6.2 points of recall@10 over the baseline, +22% relative** (McNemar exact,
-p = 0.0010 against the raw-text baseline).
+**+6.0 points of recall@10 over the baseline, +21% relative** (McNemar exact,
+p = 0.0016 against the raw-text baseline).
 
 Measured on **504 maintainer-marked duplicate pairs** the model never saw, with a
 time filter so only issues that existed when each query was filed are searchable.
@@ -36,30 +38,36 @@ Every row is the same 504-pair test split. **Bold is the best in each column.**
 | # | retriever | recall@1 | recall@5 | recall@10 | MRR |
 |---|---|---|---|---|---|
 | 0 | random (floor) | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
-| 1 | dense `bge-small-en-v1.5` | 0.1230 | 0.2123 | 0.2778 | 0.1627 |
+| 1 | dense `bge-small-en-v1.5` | 0.1290 | 0.2123 | 0.2778 | 0.1663 |
 | 2 | dense via MariaDB HNSW index | 0.1250 | 0.2004 | 0.2679 | 0.1604 |
 | 3 | BM25 (identifiers kept whole) | 0.1111 | 0.1964 | 0.2143 | 0.1423 |
 | 4 | BM25 (split on punctuation) | 0.1071 | 0.1746 | 0.2024 | 0.1351 |
 | 5 | BM25 (both forms) | 0.1091 | 0.1706 | 0.1984 | 0.1344 |
-| 6 | hybrid dense + BM25 (RRF) | 0.1290 | 0.2222 | 0.2540 | 0.1664 |
-| 7 | dense, template boilerplate stripped | 0.1230 | 0.2440 | 0.3016 | 0.1747 |
+| 6 | hybrid dense + BM25 (RRF) | 0.1349 | 0.2222 | 0.2560 | 0.1701 |
+| 7 | dense, template boilerplate stripped | 0.1270 | 0.2421 | 0.2996 | 0.1757 |
 | 8 | BM25, boilerplate stripped | 0.0694 | 0.1369 | 0.1746 | 0.0993 |
-| 9 | field-aware hybrid (dense-clean + BM25-raw) | **0.1369** | 0.2321 | 0.2817 | 0.1779 |
-| 10 | dense, fine-tuned on duplicate pairs | 0.1349 | 0.2639 | 0.3214 | 0.1871 |
-| 11 | fine-tuned dense + BM25 (RRF) | 0.1310 | 0.2381 | 0.3016 | 0.1808 |
-| 12 | fine-tuned + `bge-reranker-base` rerank | 0.1032 | 0.1944 | 0.2520 | 0.1447 |
-| 13 | fine-tuned + `bge-reranker-v2-m3` rerank | 0.0992 | 0.2044 | 0.2877 | 0.1479 |
-| 14 | **+ hard-negative mining** | 0.1329 | **0.2778** | **0.3393** | **0.1941** |
-| 15 | + title weighting (α=0.15, not shipped) | **0.1409** | 0.2817 | 0.3492 | 0.2002 |
+| 9 | field-aware hybrid (dense-clean + BM25-raw) | **0.1429** | 0.2302 | 0.2837 | 0.1807 |
+| 10 | dense, fine-tuned on duplicate pairs | 0.1409 | 0.2619 | 0.3194 | 0.1894 |
+| 11 | fine-tuned dense + BM25 (RRF) | **0.1429** | 0.2401 | 0.3036 | 0.1879 |
+| 12† | fine-tuned + `bge-reranker-base` rerank | 0.1032 | 0.1944 | 0.2520 | 0.1447 |
+| 13† | fine-tuned + `bge-reranker-v2-m3` rerank | 0.0992 | 0.2044 | 0.2877 | 0.1479 |
+| 14 | **+ hard-negative mining** (shipped) | 0.1369 | **0.2758** | **0.3373** | **0.1951** |
+| 15† | + title weighting (α=0.15, not shipped) | 0.1409 | 0.2817 | 0.3492 | 0.2002 |
 
 Rows 12–13 are scored against the same candidate lists, from the fine-tuned
 retriever at depth 50.
+
+† Scored before a fix to how ties are ordered. Issues with identical text get
+identical scores, and their order used to be left to chance. The oldest now goes
+first, and every row that uses dense search was rescored except these three. Under
+the old rule row 10 was 0.3214 and row 14 was 0.3393, so compare them with those.
+Bold ignores them.
 
 ---
 
 ## What worked, what didn't
 
-### ✅ Deleting half the input text (+2.4 recall@10)
+### ✅ Deleting half the input text (+2.2 recall@10)
 
 VS Code's bug template appends a System Info table, an A/B experiment flag dump
 and version headers to every report. Measured: **~47% of the 2,000 characters the
@@ -68,13 +76,13 @@ commit message be."* — 34 characters — followed by 2,200 characters of GPU d
 strings.
 
 Stripping it removed **53% of all text** and improved recall@10 from 0.2778 to
-0.3016. The mechanism is simple: template text is near-identical across tens of
+0.2996. The mechanism is simple: template text is near-identical across tens of
 thousands of issues, so it pulled every embedding toward the same region.
 
 ### ✅ Fine-tuning a 33M model beats a 568M reranker
 
 `bge-small-en-v1.5` (33M params) fine-tuned with `MultipleNegativesRankingLoss`
-on 2,000 duplicate pairs reaches recall@10 **0.3214**.
+on 2,000 duplicate pairs reaches recall@10 **0.3194**.
 
 `bge-reranker-v2-m3` (568M params, 17× larger) applied on top *lowers* it to
 0.2877.
@@ -133,15 +141,15 @@ fight each other.
 
 ### 🔍 The two retrievers want opposite preprocessing
 
-Stripping boilerplate helped dense (**+2.4**) and hurt BM25 (**−4.0**).
+Stripping boilerplate helped dense (**+2.2**) and hurt BM25 (**−4.0**).
 
 Version strings and OS builds are *rare literal tokens* — exactly what BM25's idf
 weighting rewards. "Same VS Code build, same crash" is a real duplicate signal.
 Dense retrieval cannot exploit repeated near-identical text and is actively
 harmed by it.
 
-Giving each retriever the representation it prefers (row 9) produced the **best
-recall@1 in the project**.
+Giving each retriever the representation it prefers (row 9) gave the **best
+recall@1 in the project** (tied with row 11).
 
 ---
 
@@ -204,7 +212,7 @@ different intent."
 Re-trained with negatives mined from each anchor's **own nearest neighbours**
 (ranks 5–60), with a false-negative guard: if A and B are both duplicates of C
 then A and B are duplicates of *each other*, so the whole chain is excluded.
-Recall@10 0.3214 → **0.3393**.
+Recall@10 0.3194 → **0.3373** (this step alone: p = 0.30).
 
 ### ❌ Title weighting — measured, then declined
 
@@ -216,6 +224,8 @@ body drowns a 60-character title. Scoring
 | α | 0.0 | **0.15** | 0.3 | 0.45 | 0.6 | 0.8 | 1.0 |
 |---|---|---|---|---|---|---|---|
 | recall@10 | 0.3393 | **0.3492** | 0.3373 | 0.3333 | 0.3155 | 0.2937 | 0.2778 |
+
+(Scored before the tie fix, like row 15, so α=0 reads 0.3393 and not 0.3373.)
 
 A single clean peak at α=0.15 — the shape of a real effect. But **p = 0.2668**
 (9 gained, 4 lost), and shipping it costs a second 124MB embedding table and 60%
@@ -265,7 +275,7 @@ says *"Please add a user setting"* versus *"breaks when selecting"*.
 rather than random ones. Not implemented — recorded as the highest-value next
 experiment.
 
-## Why recall@10 is 0.32 and not 0.9
+## Why recall@10 is 0.34 and not 0.9
 
 Three reasons, in order of size:
 
@@ -286,6 +296,30 @@ easier, such as issues with near-identical titles. In this corpus those exist an
 are trivially found — every rank-1 hit at the baseline was a case like
 *"Never ending generation."* → *"Never ending generation."*, filed minutes apart
 with the same typo.
+
+---
+
+## A second repository: Flutter
+
+The same recipe on `flutter/flutter`: 1,043 training pairs, 262 later test pairs.
+
+| | recall@1 | recall@5 | recall@10 | MRR |
+|---|---|---|---|---|
+| off-the-shelf embeddings | **0.3359** | 0.5458 | 0.6565 | 0.4291 |
+| VS Code's fine-tuned model | 0.3206 | 0.5000 | 0.5916 | 0.3987 |
+| **fine-tuned on Flutter** | 0.3282 | **0.5954** | **0.7099** | **0.4462** |
+
+**The method transfers, the trained model does not.** VS Code's model is worse on
+Flutter than no training at all (p = 0.006). Training on Flutter's own duplicates
+gains 5.3 points (26 gained, 12 lost, p = 0.034). That evidence is weaker than for
+VS Code: two versions were tried, each with one seed, and rank 1 did not improve.
+
+The VS Code model row was scored just before the tie fix, so it can be off by about
+one query. Do not compare 0.71 with VS Code's 0.34: the corpus size, the maintainers
+and the way pairs were extracted all differ.
+
+GitHub Actions runs this, borrowing a free Colab GPU: `fetch.yml` → `train.yml` →
+`export.yml`.
 
 ---
 
@@ -341,13 +375,13 @@ that produced it, and what was learned from the ones that failed.
 
 ## Limitations
 
-- **One repository.** The extraction regexes encode `microsoft/vscode`'s triage
-  conventions. Generalising means re-deriving them per repo.
+- **Each repository needs setting up.** Maintainers word duplicates differently, so
+  the extraction rules are checked by hand per repo. Two are set up (`src/repos.py`).
 - **Frozen snapshot.** The corpus is fixed at 2026-09-18. `fetch.py --since`
   supports incremental refresh, keyed on `updatedAt` rather than `createdAt`
   because an issue filed in 2024 can be marked duplicate in 2026.
 - **n = 504.** Individual steps in the pipeline are not separable at this sample
-  size — boilerplate stripping alone is p = 0.073 and the fine-tune alone is
-  p = 0.19. Only the end-to-end improvement clears significance (p = 0.0086).
+  size — boilerplate stripping alone is p = 0.11 and the fine-tune alone is
+  p = 0.13. The end-to-end improvement is clear (p = 0.0016).
 - **The reranker was not fine-tuned.** The most likely way to make stage 5 work,
   and it was not tried.

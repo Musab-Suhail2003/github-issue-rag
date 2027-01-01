@@ -26,8 +26,8 @@ token.
 | notebook | stage | produces | runtime |
 |---|---|---|---|
 | [01 · Encode corpus](01_encode_corpus.ipynb) | 3 | base vectors | ~2 min |
-| [02 · Contrastive fine-tune](02_finetune.ipynb) | 5b | recall@10 0.3016 → **0.3214** | ~5 min |
-| [03 · Hard-negative mining](03_finetune_hardneg.ipynb) | 5c | recall@10 0.3214 → **0.3393** | ~8 min |
+| [02 · Contrastive fine-tune](02_finetune.ipynb) | 5b | recall@10 0.2996 → **0.3194** | ~5 min |
+| [03 · Hard-negative mining](03_finetune_hardneg.ipynb) | 5c | recall@10 0.3194 → **0.3373** | ~8 min |
 | [04 · Cross-encoder reranking](04_rerank.ipynb) | 5 | a **negative** result (−6.7) | ~5 min |
 
 **03 is the model that ships.** 01 and 02 are the steps that led there and are

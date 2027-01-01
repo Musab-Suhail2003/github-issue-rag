@@ -1162,4 +1162,50 @@ VS Code under the new rule, n=504:
 | fine-tuned + hard negatives | 0.1369 | 0.2758 | **0.3373** | 0.1951 |
 
 58 gained, 28 lost, p = 0.0016. It was 0.3393, 58/27, p = 0.0010. The README, the
-manifest and the app still show 0.3393.
+manifest and the app were corrected in step 4.
+
+---
+
+## Multi-repo step 4 — Flutter in the app (2027-01-01)
+
+The app has a repository picker, and `?repo=flutter/flutter` links straight to one.
+`export.yml` builds Flutter's files on Actions and publishes them with the model:
+`Musab6969/flutter-issue-rag-artifacts` and `Musab6969/bge-small-flutter-dup-hardneg`.
+Comments and the full database stay private.
+
+- **Scores are measured at export**, not typed in, so the app cannot drift from the
+  model again. Flutter's export gives 0.7099, the same as the training run.
+- **The manifest names the exact model version.** Vectors only work with the model
+  that made them, and the two are separate uploads.
+- **VS Code's export is unchanged** by the rewrite: vectors, ids and issue table are
+  identical to the live files. Only the scores moved.
+- **The app uses the same tie rule as the eval.**
+- **Flutter's label suggestions are not scored**, and the app says so. The 79% is
+  VS Code's.
+
+Checked from an empty folder against the public files: an issue's own text returns
+that issue first at 1.000 in both repos (vscode #302623, flutter #181714). Memory
+peaked at about 1GB with both repos loaded, against Streamlit's 2.7GB.
+
+### VS Code rows rescored with the tie fix, n=504
+
+| | recall@1 | recall@5 | recall@10 | MRR | recall@10 before |
+|---|---|---|---|---|---|
+| dense, raw | 0.1290 | 0.2123 | 0.2778 | 0.1663 | 0.2778 |
+| dense, cleaned | 0.1270 | 0.2421 | 0.2996 | 0.1757 | 0.3016 |
+| fine-tuned | 0.1409 | 0.2619 | 0.3194 | 0.1894 | 0.3214 |
+| fine-tuned + hard negatives | 0.1369 | 0.2758 | **0.3373** | **0.1951** | 0.3393 |
+| hybrid, raw + BM25 | 0.1349 | 0.2222 | 0.2560 | 0.1701 | 0.2540 |
+| hybrid, cleaned + raw BM25 | **0.1429** | 0.2302 | 0.2837 | 0.1807 | 0.2817 |
+| hybrid, fine-tuned + BM25 | **0.1429** | 0.2401 | 0.3036 | 0.1879 | 0.3016 |
+
+| recall@10, McNemar exact | gained | lost | p |
+|---|---|---|---|
+| raw -> cleaned | 25 | 14 | 0.1081 |
+| cleaned -> fine-tuned | 23 | 13 | 0.1325 |
+| fine-tuned -> hard negatives | 34 | 25 | 0.2976 |
+| cleaned -> hard negatives | 46 | 27 | **0.0344** |
+| raw -> hard negatives | 58 | 28 | **0.0016** |
+
+No row moved by more than 0.2 points of recall@10 and no conclusion changed. The
+rerankers and title weighting were not rescored; the README marks them.

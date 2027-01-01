@@ -6,42 +6,62 @@ a websocket; there is no API layer and no client build.
 """
 from __future__ import annotations
 
+import html
 import json
-import os
+import re
 import sqlite3
 from pathlib import Path
 
 import numpy as np
 import streamlit as st
 
-# Artifacts live in a public HF dataset rather than the git repo: 172MB is too
-# much for GitHub, and Streamlit Community Cloud deploys from GitHub. They are
-# downloaded once and cached on the container's disk.
-ARTIFACT_REPO = os.getenv("ARTIFACT_REPO", "Musab6969/vscode-issue-rag-artifacts")
-LOCAL_ART = Path(__file__).parent / "artifacts"
-# The stage 5b fine-tune. Override with MODEL_ID to fall back to the base model.
-MODEL_ID = os.getenv("MODEL_ID", "Musab6969/bge-small-vscode-dup-hardneg")
+# Artifacts live in public HF datasets rather than the git repo: they are too big
+# for GitHub, and Streamlit Community Cloud deploys from GitHub. They are
+# downloaded once and cached on the container's disk. Scores, dates and the model
+# come from each repo's manifest.
+ART = Path(__file__).parent / "artifacts"
+REPOS = {
+    "microsoft/vscode": {
+        "artifacts": "Musab6969/vscode-issue-rag-artifacts",
+        "local": ART,
+        "clean_help": "Measured +2.2 points of recall@10: VS Code's bug template is "
+                      "~47% of the text the model reads.",
+        "label_note": "from the labels of similar issues — 79% contain a correct one",
+        "example": "Terminal freezes when running a long command\n\n"
+                   "Steps to reproduce:\n1. Open a terminal\n2. Run a build…",
+    },
+    "flutter/flutter": {
+        "artifacts": "Musab6969/flutter-issue-rag-artifacts",
+        "local": ART / "flutter_flutter",
+        "clean_help": "Matches how the indexed issues were cleaned. It made no "
+                      "measurable difference on Flutter.",
+        "label_note": "from the labels of similar issues — accuracy not measured for Flutter",
+        "example": "ListView jumps to the top when the keyboard opens\n\n"
+                   "Steps to reproduce:\n1. Focus a TextField inside a ListView…",
+    },
+}
 FALLBACK_MODEL = "BAAI/bge-small-en-v1.5"
 MAX_CHARS = 2000
 
-st.set_page_config(page_title="VS Code duplicate issue finder",
-                   page_icon="🔎", layout="wide")
+st.set_page_config(page_title="Duplicate issue finder", page_icon="🔎", layout="wide")
 
 
-@st.cache_resource(show_spinner="Fetching index (~172MB, first run only)…")
-def artifact_dir() -> Path:
+@st.cache_resource(show_spinner="Fetching index (first run only)…")
+def artifact_dir(repo: str) -> Path:
     """Local artifacts if present (dev), otherwise the HF dataset (deployed)."""
-    if (LOCAL_ART / "embeddings.npy").exists():
-        return LOCAL_ART
-    from huggingface_hub import hf_hub_download
-    for f in ("embeddings.npy", "issue_ids.npy", "issues.sqlite", "manifest.json"):
-        path = hf_hub_download(ARTIFACT_REPO, f, repo_type="dataset")
-    return Path(path).parent
+    local = REPOS[repo]["local"]
+    if (local / "embeddings.npy").exists():
+        return local
+    from huggingface_hub import snapshot_download
+    # One snapshot, so a publish halfway through cannot mix old and new files.
+    return Path(snapshot_download(
+        REPOS[repo]["artifacts"], repo_type="dataset",
+        allow_patterns=["embeddings.npy", "issue_ids.npy", "issues.sqlite", "manifest.json"]))
 
 
 @st.cache_resource(show_spinner="Loading index…")
-def load_index():
-    art = artifact_dir()
+def load_index(repo: str):
+    art = artifact_dir(repo)
     mat = np.load(art / "embeddings.npy", mmap_mode="r")
     ids = np.load(art / "issue_ids.npy")
     manifest = json.loads((art / "manifest.json").read_text())
@@ -49,24 +69,23 @@ def load_index():
 
 
 @st.cache_resource(show_spinner="Loading model…")
-def load_model():
+def load_model(model_id: str, revision: str | None):
     from sentence_transformers import SentenceTransformer
     try:
-        return SentenceTransformer(MODEL_ID), MODEL_ID
+        return SentenceTransformer(model_id, revision=revision)
     except Exception:
-        # The Space still works without the fine-tune, just less well. Better a
+        # The app still works without the fine-tune, just less well. Better a
         # degraded demo than a stack trace.
-        return SentenceTransformer(FALLBACK_MODEL), FALLBACK_MODEL + " (fallback)"
+        return SentenceTransformer(FALLBACK_MODEL)
 
 
 @st.cache_resource
-def meta_db():
-    return sqlite3.connect(artifact_dir() / "issues.sqlite", check_same_thread=False)
+def meta_db(repo: str):
+    return sqlite3.connect(artifact_dir(repo) / "issues.sqlite", check_same_thread=False)
 
 
 def strip_boilerplate(body: str) -> str:
     """Mirror of db.strip_boilerplate. The serving path must not import src/."""
-    import re
     body = re.sub(r"<details>.*?</details>", " ", body, flags=re.S | re.I)
     body = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
     body = re.sub(r"^\s*Type:\s*<b>.*?</b>\s*$", "", body, flags=re.I | re.M)
@@ -83,61 +102,68 @@ PROCESS_LABELS = {
     "unreleased", "new release", "candidate", "confirmed", "spam",
     "author-verification-requested", "z-author-verified", "ai-translated",
 }
+# Flutter has far more workflow labels than content ones, so list what to keep.
+FLUTTER_CONTENT = re.compile(
+    r"(a|c|d|e|f|p|t|perf|browser|dependency): |platform-|(framework|engine|tool|package)$")
 
 
-def suggest_labels(query: str, n: int = 4, k: int = 25):
-    """Predict labels by letting the k nearest issues vote, weighted by similarity.
+def is_content_label(repo: str, label: str) -> bool:
+    """Workflow labels describe what triage did, not what the issue is."""
+    if repo == "flutter/flutter":
+        return bool(FLUTTER_CONTENT.match(label))
+    return not label.startswith("*") and label not in PROCESS_LABELS
 
-    Measured on 252 held-out issues: precision 0.29, recall 0.47, and 63% of
-    issues get at least one correct label.
-    """
-    mat, ids, _ = load_index()
-    model, _ = load_model()
+
+def nearest(repo: str, query: str, k: int) -> list[tuple[int, float]]:
+    """The k most similar issues, as (number, similarity)."""
+    mat, ids, manifest = load_index(repo)
+    model = load_model(manifest["hub_model"], manifest.get("hub_revision"))
     vec = model.encode(query[:MAX_CHARS], normalize_embeddings=True,
                        convert_to_numpy=True).astype(np.float32)
     sims = np.asarray(mat) @ vec
-    top = np.argpartition(-sims, k)[:k]
-    cur = meta_db().cursor()
+    kth = np.partition(sims, len(sims) - k)[len(sims) - k]
+    near = np.flatnonzero(sims >= kth - 1e-5)
+    # Same rule as VectorRetriever: identical issues tie, the oldest goes first.
+    exact = np.round(np.asarray(mat[near], dtype=np.float64) @ vec.astype(np.float64), 6)
+    order = np.argsort(-exact, kind="stable")[:k]
+    return [(int(ids[near[i]]), float(exact[i])) for i in order]
+
+
+def suggest_labels(repo: str, query: str, n: int = 4, k: int = 25):
+    """Predict labels by letting the k nearest issues vote, weighted by similarity."""
+    cur = meta_db(repo).cursor()
     votes: dict[str, float] = {}
-    for i in top:
-        row = cur.execute("SELECT labels FROM issues WHERE number=?",
-                          (int(ids[i]),)).fetchone()
-        if not row or not row[0]:
-            continue
-        for lab in row[0].split(","):
-            # Workflow labels describe what triage did, not what the issue is.
-            if lab.startswith("*") or lab in PROCESS_LABELS:
-                continue
-            votes[lab] = votes.get(lab, 0.0) + max(0.0, float(sims[i]))
+    for number, sim in nearest(repo, query, k):
+        row = cur.execute("SELECT labels FROM issues WHERE number=?", (number,)).fetchone()
+        for lab in (row[0] or "").split(",") if row else []:
+            if lab and is_content_label(repo, lab):
+                votes[lab] = votes.get(lab, 0.0) + max(0.0, sim)
     total = sum(votes.values()) or 1.0
     return [(l, v / total) for l, v in sorted(votes.items(), key=lambda x: -x[1])[:n]]
 
 
-def search(query: str, k: int = 10):
-    mat, ids, _ = load_index()
-    model, _ = load_model()
-    vec = model.encode(query[:MAX_CHARS], normalize_embeddings=True,
-                       convert_to_numpy=True).astype(np.float32)
-    sims = np.asarray(mat) @ vec
-    top = np.argpartition(-sims, k)[:k]
-    top = top[np.argsort(-sims[top])]
+def search(repo: str, query: str, k: int = 10):
+    cur = meta_db(repo).cursor()
     rows = []
-    cur = meta_db().cursor()
-    for i in top:
-        n = int(ids[i])
+    for number, sim in nearest(repo, query, k):
         r = cur.execute(
             "SELECT number,title,snippet,state,state_reason,url,created_at,labels "
-            "FROM issues WHERE number=?", (n,)).fetchone()
+            "FROM issues WHERE number=?", (number,)).fetchone()
         if r:
-            rows.append((float(sims[i]), r))
+            rows.append((sim, r))
     return rows
 
 
-mat, ids, manifest = load_index()
+st.title("🔎 Duplicate issue finder")
+# ?repo=flutter/flutter opens the app on that repo, so it can be linked to.
+names = list(REPOS)
+asked = st.query_params.get("repo")
+repo = st.selectbox("Repository", names, index=names.index(asked) if asked in names else 0)
+cfg = REPOS[repo]
+_, _, manifest = load_index(repo)
 
-st.title("🔎 VS Code duplicate issue finder")
 st.caption(
-    f"Semantic search over **{manifest['issues']:,}** `microsoft/vscode` issues "
+    f"Semantic search over **{manifest['issues']:,}** `{repo}` issues "
     f"created since {manifest['corpus_start']} · snapshot {manifest['snapshot_date']}"
 )
 
@@ -152,8 +178,8 @@ with st.sidebar:
     )
     st.divider()
     st.caption(
-        f"**Model** · `{manifest['base_model']}` fine-tuned on 2,000 duplicate "
-        "pairs with MultipleNegativesRankingLoss."
+        f"**Model** · `{manifest['base_model']}` fine-tuned on "
+        f"{manifest.get('trained_pairs', 2000):,} duplicate pairs with MultipleNegativesRankingLoss."
     )
     st.caption(
         f"**Why {manifest['recall_at_10']:.2f} and not 0.9** · ground truth is maintainer-marked, so real "
@@ -164,15 +190,13 @@ with st.sidebar:
 st.markdown("Paste an issue — title on the first line, body below.")
 query = st.text_area(
     "New issue", height=180, label_visibility="collapsed",
-    placeholder="Terminal freezes when running a long command\n\n"
-                "Steps to reproduce:\n1. Open a terminal\n2. Run a build…",
+    placeholder=cfg["example"],
 )
 
 col1, col2 = st.columns([1, 6])
 go = col1.button("Find duplicates", type="primary")
 clean = col2.checkbox("Strip template boilerplate", value=True,
-                      help="Measured +2.4 recall@10: VS Code's bug template is "
-                           "~47% of the text the model reads.")
+                      help=cfg["clean_help"])
 
 if go and query.strip():
     text = query if not clean else (
@@ -180,12 +204,12 @@ if go and query.strip():
         strip_boilerplate(query.split("\n", 1)[1] if "\n" in query else "")
     )
     with st.spinner("Searching…"):
-        results = search(text, k)
-        labels = suggest_labels(text)
+        results = search(repo, text, k)
+        labels = suggest_labels(repo, text)
     if labels:
         st.markdown("**Suggested labels** "
                     "<span style='opacity:.6;font-size:.85em'>"
-                    "(from the labels of similar issues — 79% contain a correct one)"
+                    f"({cfg['label_note']})"
                     "</span>", unsafe_allow_html=True)
         st.markdown(" ".join(f"`{l}` <span style='opacity:.5'>{c:.0%}</span>"
                              for l, c in labels), unsafe_allow_html=True)
@@ -203,7 +227,7 @@ if go and query.strip():
             st.caption(" · ".join(bits) + (f" · {labels}" if labels else ""))
             if snippet:
                 st.markdown(
-                    f"<div style='opacity:.75;font-size:.9em'>{snippet[:320]}…</div>",
+                    f"<div style='opacity:.75;font-size:.9em'>{html.escape(snippet[:320])}…</div>",
                     unsafe_allow_html=True)
 elif go:
     st.warning("Paste an issue first.")
